@@ -31,6 +31,50 @@ test("newestRunDir picks the latest start time and ignores other names", () => {
   assert.equal(Model.newestRunDir([]), "")
 })
 
+test("newestRunDir compares absolute paths across projects by start time", () => {
+  const paths = [
+    "/p/skool/.sandcastle/logs/spec-60-2026-11-01T13-02-27-986Z",
+    "/p/mozaicon/.sandcastle/logs/spec-260-2026-12-01T21-22-48-203Z",
+    "/p/mozaicon/.sandcastle/logs/spec-260-2026-12-01T21-17-49-846Z",
+    "",
+  ]
+  assert.equal(Model.newestRunDir(paths), "/p/mozaicon/.sandcastle/logs/spec-260-2026-12-01T21-22-48-203Z")
+  assert.equal(Model.projectName(Model.newestRunDir(paths)), "mozaicon")
+})
+
+test("globRoot is the directory above the first glob segment", () => {
+  assert.equal(Model.globRoot("/home/b/Projects/*"), "/home/b/Projects")
+  assert.equal(Model.globRoot("/home/b/{a,b}"), "")
+  assert.equal(Model.globRoot("/home/b/work-?/x"), "/home/b")
+  assert.equal(Model.globRoot("/*"), "/")
+  assert.equal(Model.globRoot("/home/b/Projects/skool"), "")
+})
+
+test("parseDiscovery sorts lines by kind and skips junk", () => {
+  const found = Model.parseDiscovery([
+    "R|/p",
+    "P|/p/a",
+    "P|/p/b",
+    "S|/p/b/.sandcastle",
+    "L|/p/b/.sandcastle/logs",
+    "garbage",
+    "L|",
+    "",
+  ].join("\n"))
+  assert.deepEqual(found, {
+    root: "/p",
+    projects: ["/p/a", "/p/b"],
+    sandcastles: ["/p/b/.sandcastle"],
+    logs: ["/p/b/.sandcastle/logs"],
+  })
+})
+
+test("sameList compares element by element", () => {
+  assert.equal(Model.sameList(["a", "b"], ["a", "b"]), true)
+  assert.equal(Model.sameList(["a"], ["a", "b"]), false)
+  assert.equal(Model.sameList(null, []), true)
+})
+
 test("parseSnapshot accepts schema 1 and rejects others", () => {
   const ok = Model.parseSnapshot(JSON.stringify(fixture()))
   assert.equal(ok.ok, true)

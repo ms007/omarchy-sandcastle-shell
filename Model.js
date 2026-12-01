@@ -51,13 +51,14 @@ function expandHome(path, home) {
   return p.replace(/\/+$/, "")
 }
 
-// The newest run directory among `ls` output lines, or "" when there is none.
+// The newest run directory among names or absolute paths (one per project's
+// logs/), or "" when there is none. Paths come back unchanged.
 function newestRunDir(names) {
   var best = ""
   var bestStamp = ""
   for (var i = 0; i < names.length; i++) {
-    var name = String(names[i]).trim()
-    var match = RUN_DIR.exec(name)
+    var name = String(names[i]).trim().replace(/\/+$/, "")
+    var match = RUN_DIR.exec(baseName(name))
     if (!match) continue
     if (match[2] > bestStamp) {
       best = name
@@ -65,6 +66,49 @@ function newestRunDir(names) {
     }
   }
   return best
+}
+
+// The directory above the first path segment with a glob character, where new
+// projects show up. "" when the pattern is a plain path.
+function globRoot(pattern) {
+  var parts = String(pattern || "").split("/")
+  for (var i = 0; i < parts.length; i++) {
+    if (/[*?[]/.test(parts[i])) return parts.slice(0, i).join("/") || "/"
+  }
+  return ""
+}
+
+// Parses the discovery script's "<kind>|<path>" lines: R = glob root,
+// P = project, S = its .sandcastle, L = its .sandcastle/logs.
+function parseDiscovery(text) {
+  var out = { root: "", projects: [], sandcastles: [], logs: [] }
+  var lines = String(text || "").split("\n")
+  for (var i = 0; i < lines.length; i++) {
+    var line = lines[i]
+    var bar = line.indexOf("|")
+    if (bar !== 1) continue
+    var path = line.slice(2)
+    if (path === "") continue
+    var kind = line[0]
+    if (kind === "R") out.root = path
+    else if (kind === "P") out.projects.push(path)
+    else if (kind === "S") out.sandcastles.push(path)
+    else if (kind === "L") out.logs.push(path)
+  }
+  return out
+}
+
+function sameList(a, b) {
+  a = a || []
+  b = b || []
+  if (a.length !== b.length) return false
+  for (var i = 0; i < a.length; i++) if (a[i] !== b[i]) return false
+  return true
+}
+
+// The project a run directory belongs to: <project>/.sandcastle/logs/<run>.
+function projectName(runDir) {
+  return baseName(dirName(dirName(dirName(runDir))))
 }
 
 // { ok: true, snapshot } or { ok: false, error, raw }. `raw` is the parsed
@@ -345,6 +389,10 @@ if (typeof module !== "undefined") {
     GLYPHS: GLYPHS,
     expandHome: expandHome,
     newestRunDir: newestRunDir,
+    globRoot: globRoot,
+    parseDiscovery: parseDiscovery,
+    sameList: sameList,
+    projectName: projectName,
     parseSnapshot: parseSnapshot,
     runKey: runKey,
     claimsRunning: claimsRunning,

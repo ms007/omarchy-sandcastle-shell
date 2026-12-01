@@ -35,7 +35,9 @@ The end of a run (finished, limit reached, error, crash) can also go to Telegram
 
 The runner writes `.sandcastle/logs/spec-<N>-<ts>/status.json` on every state change (schema version 1). The widget never calls GitHub. Everything is event driven:
 
-- `inotifywait` on `.sandcastle/logs` finds new runs, status updates and log writes
+- every directory matching `projectPath` (a glob, `~/Projects/*` by default) that has a `.sandcastle/logs` is watched. The widget shows the newest run across all of them, so with two runs going at once you see the one started last
+- `inotifywait` on all `.sandcastle/logs` dirs finds new runs, status updates and log writes
+- a second, non-recursive `inotifywait` on the glob root, the projects and their `.sandcastle` dirs notices new projects and a first run's `logs` dir, so a fresh clone needs no restart
 - `waitpid` on the runner pid detects a crash the moment it happens
 - an in-process timer checks the stall threshold, plus a full re-read every 60 s while a run is active, as a safety net after suspend
 
@@ -57,8 +59,10 @@ omarchy bar move ms007.omarchy-sandcastle-shell --section right
 Inline on the widget's entry in `~/.config/omarchy/shell.json`:
 
 ```json
-{ "id": "ms007.omarchy-sandcastle-shell", "projectPath": "~/Projects/skool", "stallWarnMinutes": 5 }
+{ "id": "ms007.omarchy-sandcastle-shell", "projectPath": "~/Projects/*", "stallWarnMinutes": 5 }
 ```
+
+`projectPath` is a shell glob or a single project directory. Glob characters are only noticed for new projects below the directory above the first glob segment (`~/Projects` for `~/Projects/*`).
 
 Run `omarchy-shell shell reloadConfig` after editing the file by hand.
 
@@ -74,4 +78,4 @@ omarchy-shell ms007.omarchy-sandcastle-shell toggle   # also open, close
 - `omarchy plugin validate ~/Projects/omarchy-sandcastle-shell` checks the manifest. Point it at the repo, not the symlink.
 - The shell's file watcher does not follow the symlink. Run `omarchy restart shell` after every change.
 - Logs: `journalctl -t omarchy-shell -f`
-- `tests/fixtures/running.json` is a valid status file. To try the widget without a real run, point `projectPath` at a scratch directory, start `sleep 600 &`, and move a copy with that pid into `<scratch>/.sandcastle/logs/spec-1-2026-01-01T00-00-00-000Z/status.json`. Use `mv`, the way the runner writes it.
+- `tests/fixtures/running.json` is a valid status file. To try the widget without a real run, point `projectPath` at a scratch directory (or a glob over scratch directories), start `sleep 600 &`, and move a copy with that pid into `<scratch>/.sandcastle/logs/spec-1-2026-01-01T00-00-00-000Z/status.json`. Use `mv`, the way the runner writes it.

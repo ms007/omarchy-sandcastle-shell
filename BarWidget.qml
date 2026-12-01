@@ -22,6 +22,7 @@ Panel {
   readonly property var snapshot: service ? service.snapshot : null
   readonly property bool runActive: service ? service.active === true : false
   readonly property string level: service ? service.level : "normal"
+  readonly property string projectName: service ? service.projectName || "" : ""
 
   readonly property color foreground: bar ? bar.foreground : Commons.Color.foreground
   readonly property color dim: Qt.darker(foreground, 1.55)
@@ -82,7 +83,7 @@ Panel {
     text: Model.GLYPHS.plant
     foreground: root.iconColor
     tooltipText: root.snapshot
-      ? "Sandcastle · Spec #" + root.snapshot.spec.number + (Model.progressText(root.snapshot) ? " · " + Model.progressText(root.snapshot) : "")
+      ? "Sandcastle · " + (root.projectName ? root.projectName + " · " : "") + "Spec #" + root.snapshot.spec.number + (Model.progressText(root.snapshot) ? " · " + Model.progressText(root.snapshot) : "")
       : "Sandcastle"
     onPressed: function(buttonCode) { root.toggle() }
   }
@@ -146,6 +147,7 @@ Panel {
               meta: root.snapshot ? String(root.snapshot.spec.title || "") : ""
               detail: {
                 var parts = []
+                if (root.projectName) parts.push(root.projectName)
                 var progress = Model.progressText(root.snapshot)
                 if (progress) parts.push(progress)
                 var duration = Model.runDuration(root.snapshot, root.now)

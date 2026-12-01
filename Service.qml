@@ -3,12 +3,66 @@ import Quickshell
 import Quickshell.Io
 import "Model.js" as Model
 
-// One instance per shell (the bar creates a widget per monitor). Watches the
-// project's .sandcastle/logs for the newest run, reads its status.json and
-// sends the notifications. Everything is event driven: inotifywait for files,
-// waitpid for the runner process, and only cheap in-process timers.
+// One instance per shell (the bar creates a widget per monitor). Finds every
+// project matching the projectPath glob, watches their .sandcastle/logs for
+// the newest run, reads its status.json and sends the notifications.
+// Everything is event driven: inotifywait for files, waitpid for the runner
+// process, and only cheap in-process timers.
 Item {
   id: root
+
+  // One inotifywait with restart and backoff. Emits `lost` when it died on
+  // its own, so the service can look again which paths still exist.
+  component Watcher: Item {
+    id: w
+    property var options: []
+    property var paths: []
+    property int failures: 0
+    property bool stopping: false
+    signal lineRead(string line)
+    signal lost()
+
+    function apply(nextOptions, nextPaths) {
+      var same = Model.sameList(nextOptions, w.options) && Model.sameList(nextPaths, w.paths)
+      w.options = nextOptions
+      w.paths = nextPaths
+      if (proc.running) {
+        if (same) return
+        w.stopping = true
+        proc.running = false  // onExited starts it again
+      } else {
+        w.start()
+      }
+    }
+    function start() {
+      if (proc.running || w.paths.length === 0) return
+      proc.command = ["inotifywait", "-m", "-q"].concat(w.options, ["--format", "%e|%w%f"], w.paths)
+      proc.running = true
+    }
+
+    Process {
+      id: proc
+      stdout: SplitParser { onRead: function(line) { w.lineRead(line) } }
+      onStarted: failureReset.restart()
+      onExited: function(exitCode) {
+        failureReset.stop()
+        if (w.stopping) {
+          w.stopping = false
+          w.start()
+        } else {
+          w.failures++
+          retry.restart()
+        }
+      }
+    }
+    // A watcher that stays up for a while has recovered; back off only on a loop.
+    Timer { id: failureReset; interval: 30000; onTriggered: w.failures = 0 }
+    Timer {
+      id: retry
+      interval: Math.min(60000, 1000 * Math.pow(2, Math.min(w.failures, 6)))
+      onTriggered: w.lost()
+    }
+  }
 
   readonly property string pluginId: "ms007.omarchy-sandcastle-shell"
 
@@ -18,13 +72,20 @@ Item {
 
   readonly property string home: Quickshell.env("HOME")
   readonly property var settings: Model.layoutEntry(shell ? shell.barConfig : null, pluginId) || ({})
-  readonly property string projectPath: Model.expandHome(settings.projectPath || "~/Projects/skool", home)
+  // A glob ("~/Projects/*") or a single project directory.
+  readonly property string projectGlob: Model.expandHome(settings.projectPath || "~/Projects/*", home)
+  readonly property string globRoot: Model.globRoot(projectGlob)
   readonly property int stallWarnMinutes: Math.max(1, Number(settings.stallWarnMinutes) || 5)
-  readonly property string sandcastleDir: projectPath + "/.sandcastle"
-  readonly property string logsDir: sandcastleDir + "/logs"
 
-  // The newest run directory (absolute), "" when there is none.
+  // Found by discover(): matching project dirs, their .sandcastle dirs and
+  // their .sandcastle/logs dirs.
+  property var projectDirs: []
+  property var sandcastleDirs: []
+  property var logsDirs: []
+
+  // The newest run directory (absolute) across all projects, "" when there is none.
   property string runDir: ""
+  readonly property string projectName: runDir === "" ? "" : Model.projectName(runDir)
   property var snapshot: null
   // Parsed JSON of a status.json in a format this widget doesn't know.
   property var foreignSnapshot: null
@@ -49,17 +110,48 @@ Item {
     ? String(snapshot.active.logPath) : ""
   readonly property string level: Model.iconLevel(snapshot, lastOutputAt, now, stallWarnMinutes)
 
-  // "logs": recursive watch on logs/. "parent": logs/ is missing, so watch
-  // .sandcastle/ (not recursively, it holds the worktrees) until it appears.
-  property string watchMode: ""
-  property int watchFailures: 0
-  property bool watchStopping: false
-
   function log(msg) { console.log("sandcastle-shell: " + msg) }
 
+  // Prints R|<glob root>, then P|, S|, L| lines per matching project. IFS is
+  // a newline so the glob expands without splitting paths with spaces.
+  readonly property string discoverScript: "IFS='\n'\n"
+    + "[ -n \"$2\" ] && [ -d \"$2\" ] && printf 'R|%s\\n' \"$2\"\n"
+    + "for p in $1; do\n"
+    + "  [ -d \"$p\" ] || continue\n"
+    + "  printf 'P|%s\\n' \"$p\"\n"
+    + "  [ -d \"$p/.sandcastle\" ] && printf 'S|%s\\n' \"$p/.sandcastle\"\n"
+    + "  [ -d \"$p/.sandcastle/logs\" ] && printf 'L|%s\\n' \"$p/.sandcastle/logs\"\n"
+    + "done\n"
+    + "exit 0\n"
+
+  function discover() {
+    if (root.projectGlob === "") return
+    if (discoverProc.running) { discoverProc.again = true; return }
+    discoverProc.command = ["sh", "-c", root.discoverScript, "sh", root.projectGlob, root.globRoot]
+    discoverProc.running = true
+  }
+
+  function applyDiscovery(found) {
+    root.projectDirs = found.projects
+    root.sandcastleDirs = found.sandcastles
+    if (!Model.sameList(found.logs, root.logsDirs)) root.log("watching " + (found.logs.join(", ") || "nothing"))
+    root.logsDirs = found.logs
+    logsWatcher.apply(
+      ["-r", "-e", "create,moved_to,close_write,modify,delete_self,move_self"],
+      found.logs)
+    // Not recursive: .sandcastle holds the worktrees, the projects their sources.
+    dirsWatcher.apply(
+      ["-e", "create,moved_to,delete,moved_from,delete_self,move_self"],
+      (found.root ? [found.root] : []).concat(found.projects, found.sandcastles))
+    rescan()
+  }
+
   function rescan() {
+    if (root.logsDirs.length === 0) { root.switchRun(""); return }
     if (listProc.running) { listProc.again = true; return }
-    listProc.command = ["ls", "-1", root.logsDir]
+    listProc.command = ["sh", "-c",
+      "for d in \"$@\"; do for e in \"$d\"/spec-*; do [ -d \"$e\" ] && printf '%s\\n' \"$e\"; done; done; exit 0",
+      "sh"].concat(root.logsDirs)
     listProc.running = true
   }
 
@@ -118,49 +210,40 @@ Item {
     if (t - root.lastOutputAt >= 1000) root.lastOutputAt = t
   }
 
-  function handleWatchLine(line) {
+  function handleLogsLine(line) {
     var ev = Model.parseWatchLine(line)
     if (!ev) return
     var has = function(name) { return ev.events.indexOf(name) >= 0 }
-    if (root.watchMode === "parent") {
-      if (ev.path === root.logsDir && has("CREATE")) restartWatcher()
-      return
-    }
     var dir = Model.dirName(ev.path)
     var name = Model.baseName(ev.path)
-    if (dir === root.logsDir && has("ISDIR") && (has("CREATE") || has("MOVED_TO"))) {
+    if (root.logsDirs.indexOf(dir) >= 0 && has("ISDIR") && (has("CREATE") || has("MOVED_TO"))) {
       rescan()
     } else if (dir === root.runDir && name === "status.json" && (has("MOVED_TO") || has("CLOSE_WRITE"))) {
       readStatus()
     } else if (has("MODIFY") && ev.path === root.activeLogPath) {
       markOutput()
     } else if (has("DELETE_SELF") || has("MOVE_SELF")) {
-      restartWatcher()
+      discoverSoon.restart()
     }
   }
 
-  function startWatcher() {
-    if (root.projectPath === "") return
-    probeProc.command = ["test", "-d", root.logsDir]
-    probeProc.running = true
-  }
-
-  function restartWatcher() {
-    root.watchMode = ""
-    if (watchProc.running) {
-      root.watchStopping = true
-      watchProc.running = false  // onExited restarts it
+  // New or removed projects, .sandcastle or logs dirs. Everything else that
+  // happens in a project's top level is ignored.
+  function handleDirsLine(line) {
+    var ev = Model.parseWatchLine(line)
+    if (!ev) return
+    var has = function(name) { return ev.events.indexOf(name) >= 0 }
+    var name = Model.baseName(ev.path)
+    if (has("DELETE_SELF") || has("MOVE_SELF")
+        || (has("ISDIR") && (Model.dirName(ev.path) === root.globRoot || name === ".sandcastle" || name === "logs"))) {
+      discoverSoon.restart()
     }
-    else watchRestart.restart()
   }
 
-  onProjectPathChanged: {
-    root.runDir = ""
-    root.snapshot = null
-    root.foreignSnapshot = null
-    root.crashed = false
-    restartWatcher()
-    rescan()
+  onProjectGlobChanged: {
+    root.switchRun("")
+    root.logsDirs = []
+    discover()
   }
 
   // Reads the active log's mtime once, so a shell restart mid-run doesn't
@@ -171,43 +254,31 @@ Item {
     statProc.running = true
   }
 
-  Component.onCompleted: {
-    startWatcher()
-    rescan()
+  Component.onCompleted: discover()
+
+  Watcher {
+    id: logsWatcher
+    onLineRead: function(line) { root.handleLogsLine(line) }
+    onLost: root.discover()
   }
+
+  Watcher {
+    id: dirsWatcher
+    onLineRead: function(line) { root.handleDirsLine(line) }
+    onLost: root.discover()
+  }
+
+  // A git clone or a first run creates several dirs at once: look once after.
+  Timer { id: discoverSoon; interval: 300; onTriggered: root.discover() }
 
   Process {
-    id: probeProc
+    id: discoverProc
+    property bool again: false
+    stdout: StdioCollector { id: discoverOut; waitForEnd: true }
     onExited: function(exitCode) {
-      root.watchMode = exitCode === 0 ? "logs" : "parent"
-      watchProc.command = root.watchMode === "logs"
-        ? ["inotifywait", "-m", "-r", "-q", "-e", "create,moved_to,close_write,modify,delete_self,move_self",
-           "--format", "%e|%w%f", root.logsDir]
-        : ["inotifywait", "-m", "-q", "-e", "create,moved_to,delete_self,move_self",
-           "--format", "%e|%w%f", root.sandcastleDir]
-      watchProc.running = true
-      if (root.watchMode === "logs") root.rescan()
+      if (again) { again = false; root.discover(); return }
+      root.applyDiscovery(Model.parseDiscovery(discoverOut.text))
     }
-  }
-
-  Process {
-    id: watchProc
-    stdout: SplitParser { onRead: function(line) { root.handleWatchLine(line) } }
-    onStarted: watchFailureReset.restart()
-    onExited: function(exitCode) {
-      watchFailureReset.stop()
-      if (root.watchStopping) root.watchStopping = false
-      else root.watchFailures++
-      watchRestart.restart()
-    }
-  }
-
-  // A watcher that stays up for a while has recovered; back off only on a loop.
-  Timer { id: watchFailureReset; interval: 30000; onTriggered: root.watchFailures = 0 }
-  Timer {
-    id: watchRestart
-    interval: Math.min(60000, 1000 * Math.pow(2, Math.min(root.watchFailures, 6)))
-    onTriggered: root.startWatcher()
   }
 
   Process {
@@ -215,12 +286,7 @@ Item {
     property bool again: false
     stdout: StdioCollector { id: listOut; waitForEnd: true }
     onExited: function(exitCode) {
-      if (exitCode === 0) {
-        var newest = Model.newestRunDir(listOut.text.split("\n"))
-        root.switchRun(newest === "" ? "" : root.logsDir + "/" + newest)
-      } else {
-        root.switchRun("")
-      }
+      root.switchRun(exitCode === 0 ? Model.newestRunDir(listOut.text.split("\n")) : "")
       if (again) { again = false; root.rescan() }
     }
   }
